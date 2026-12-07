@@ -479,7 +479,7 @@ def main() -> int:
         if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
     ]
 
-    print(f"Analyzing {len(display_findings)} large findings...")
+    print(f"Analyzing {len(display_findings)} largest file findings...")
 
     deep_analysis = {}
 
@@ -586,7 +586,7 @@ def main() -> int:
 
     return 0
 
-    
+
 
 if __name__ == "__main__":
     raise SystemExit(main())
