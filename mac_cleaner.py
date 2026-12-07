@@ -19,9 +19,10 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.2"
+VERSION = "0.3"
 HOME = Path.home()
 DAY = 86400
+MIN_DISPLAY_SIZE_BYTES = 200 * 1024 * 1024
 
 # Roots are deliberately narrow. Personal folders (Desktop, Documents,
 # Downloads, Photos, Movies, Music and arbitrary project folders) are excluded.
@@ -225,51 +226,203 @@ def scan() -> tuple[list[Finding], list[ScanError], list[dict], list[dict]]:
     errors = [ScanError(path, err) for path, err in sorted(error_set)]
     return findings, errors, app_inventory(), root_summary
 
+def write_reports(
+    findings: list[Finding],
+    errors: list[ScanError],
+    apps: list[dict],
+    roots: list[dict],
+    diagnostics: dict,
+    out_dir: Path
+) -> tuple[Path, Path]:
 
-def write_reports(findings: list[Finding], errors: list[ScanError], apps: list[dict], roots: list[dict], diagnostics: dict, out_dir: Path) -> tuple[Path, Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
+
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    jp, cp = out_dir / f"maccleaner-report-{stamp}.json", out_dir / f"maccleaner-report-{stamp}.csv"
-    payload = {"tool": "MacCleaner", "version": VERSION,
+
+    jp = out_dir / f"maccleaner-report-{stamp}.json"
+    cp = out_dir / f"maccleaner-report-{stamp}.csv"
+
+    # Only large findings are included in detailed reports.
+    display_findings = [
+        item for item in findings
+        if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
+    ]
+
+    payload = {
+        "tool": "MacCleaner",
+        "version": VERSION,
         "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
-        "mode": "READ_ONLY_NO_DELETION", "safety_policy": "No automatic orphan detection and no cleanup actions",
-        "root_summary": roots, "findings": [asdict(x) for x in findings],
-        "errors": [asdict(x) for x in errors], "installed_apps": apps,
-        "storage_diagnostics": diagnostics}
-    jp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    fields = list(asdict(findings[0]).keys()) if findings else list(Finding.__dataclass_fields__.keys())
+        "mode": "READ_ONLY_NO_DELETION",
+        "safety_policy": "No automatic orphan detection and no cleanup actions",
+
+        "minimum_display_size_bytes": MIN_DISPLAY_SIZE_BYTES,
+        "findings_total_count": len(findings),
+        "findings_displayed_count": len(display_findings),
+
+        "root_summary": roots,
+        "findings": [asdict(x) for x in display_findings],
+        "errors": [asdict(x) for x in errors],
+        "installed_apps": apps,
+        "storage_diagnostics": diagnostics
+    }
+
+    jp.write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2),
+        encoding="utf-8"
+    )
+
+    fields = list(Finding.__dataclass_fields__.keys())
+
     with cp.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
-        writer.writerows(asdict(x) for x in findings)
+        writer.writerows(
+            asdict(item) for item in display_findings
+        )
+
     return jp, cp
 
-
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Read-only macOS System Data and Library storage analyzer")
-    parser.add_argument("--output", default=str(Path.cwd() / "MacCleaner-Reports"), help="Report output directory")
+    parser = argparse.ArgumentParser(
+        description="Read-only macOS System Data and Library storage analyzer"
+    )
+
+    parser.add_argument(
+        "--output",
+        default=str(Path.cwd() / "MacCleaner-Reports"),
+        help="Report output directory"
+    )
+
     args = parser.parse_args()
+
     if platform.system() != "Darwin":
-        print("WARNING: MacCleaner is designed for macOS; macOS-specific storage diagnostics will be skipped.")
+        print(
+            "WARNING: MacCleaner is designed for macOS; "
+            "macOS-specific storage diagnostics will be skipped."
+        )
+
     print(f"\nMacCleaner {VERSION} — READ-ONLY STORAGE ANALYSIS")
-    print("No files will be deleted, moved, renamed, or modified. Do not run with sudo.\n")
+    print(
+        "No files will be deleted, moved, renamed, or modified. "
+        "Do not run with sudo.\n"
+    )
+
     findings, errors, apps, roots = scan()
+
     diagnostics = storage_diagnostics()
-    jp, cp = write_reports(findings, errors, apps, roots, diagnostics, Path(args.output))
+
+    # Filter only for display. The complete scan remains unchanged.
+    display_findings = [
+        item for item in findings
+        if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
+    ]
+
+    jp, cp = write_reports(
+        findings,
+        errors,
+        apps,
+        roots,
+        diagnostics,
+        Path(args.output)
+    )
+
+    # Classification totals use ALL findings, not filtered findings.
     totals: dict[str, int] = {}
     counts: dict[str, int] = {}
+
     for item in findings:
-        totals[item.classification] = totals.get(item.classification, 0) + item.size_bytes
-        counts[item.classification] = counts.get(item.classification, 0) + 1
-    print(f"Installed app bundles: {len(apps)} | Findings: {len(findings)} | Unique scan errors: {len(errors)}")
+        totals[item.classification] = (
+            totals.get(item.classification, 0) + item.size_bytes
+        )
+
+        counts[item.classification] = (
+            counts.get(item.classification, 0) + 1
+        )
+
+    print(
+        f"Installed app bundles: {len(apps)} | "
+        f"Total findings: {len(findings)} | "
+        f"Displayed findings: {len(display_findings)} | "
+        f"Unique scan errors: {len(errors)}"
+    )
+
+    print(
+        f"\nMinimum displayed size: "
+        f"{human_size(MIN_DISPLAY_SIZE_BYTES)}"
+    )
+
     print("\nLargest scanned Library/Developer roots:")
-    for item in sorted(roots, key=lambda x: x["size_bytes"], reverse=True)[:12]:
-        print(f"  {human_size(item['size_bytes']):>12}  {item['path']}")
-    print("\nClassification totals:")
+
+    for item in sorted(
+        roots,
+        key=lambda x: x["size_bytes"],
+        reverse=True
+    )[:12]:
+
+        print(
+            f"  {human_size(item['size_bytes']):>12}  "
+            f"{item['path']}"
+        )
+
+    print("\nLarge storage findings:")
+
+    if display_findings:
+        item_width = max(
+            20,
+            min(35, max(len(Path(x.path).name) for x in display_findings))
+        )
+
+        group_width = max(
+            20,
+            min(28, max(len(x.root_group) for x in display_findings))
+        )
+
+        header = (
+            f"{'ITEM':<{item_width}} "
+            f"{'GROUP':<{group_width}} "
+            f"{'SIZE':>12} "
+            f"{'AGE (DAYS)':>12}"
+        )
+
+        print(header)
+        print("-" * len(header))
+
+        for item in display_findings:
+            name = Path(item.path).name
+
+            age = (
+                str(item.age_days)
+                if item.age_days is not None
+                else "Unknown"
+            )
+
+            print(
+                f"{name:<{item_width}} "
+                f"{item.root_group:<{group_width}} "
+                f"{human_size(item.size_bytes):>12} "
+                f"{age:>12}"
+            )
+
+    else:
+        print("No findings above the minimum display size.")
+
+    print("\nClassification totals (all findings):")
+
     for key in sorted(totals):
-        print(f"  {key:30} {counts[key]:5} item(s)  {human_size(totals[key])}")
-    print(f"\nJSON report: {jp}\nCSV report:  {cp}")
-    print("\nIMPORTANT: All findings are review-only or protected. Nothing is marked safe to delete.")
+        print(
+            f"  {key:30} "
+            f"{counts[key]:5} item(s)  "
+            f"{human_size(totals[key])}"
+        )
+
+    print(f"\nJSON report: {jp}")
+    print(f"CSV report:  {cp}")
+
+    print(
+        "\nIMPORTANT: All findings are review-only or protected. "
+        "Nothing is marked safe to delete."
+    )
+
     return 0
 
 if __name__ == "__main__":
