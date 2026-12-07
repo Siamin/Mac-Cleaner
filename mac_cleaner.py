@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.3"
+VERSION = "0.4"
 HOME = Path.home()
 DAY = 86400
 MIN_DISPLAY_SIZE_BYTES = 200 * 1024 * 1024
@@ -72,6 +72,167 @@ class Finding:
 class ScanError:
     path: str
     error: str
+
+
+
+def deep_analyze(path: Path, top_n: int = 10) -> dict:
+    """Read-only deep analysis of one finding. Never follows symlinks."""
+
+    total_bytes = 0
+    file_count = 0
+    directory_count = 0
+    extension_stats = {}
+    child_stats = {}
+    largest_files = []
+    errors = []
+
+    def get_extension(file_path: Path) -> str:
+        return file_path.suffix.lower() or "[no extension]"
+
+    try:
+        root_stat = path.stat(follow_symlinks=False)
+
+        if path.is_symlink():
+            return {"path": str(path), "error": "Symbolic links are not analyzed"}
+
+        if path.is_file():
+            total_bytes = root_stat.st_size
+            file_count = 1
+
+            ext = get_extension(path)
+            extension_stats[ext] = {
+                "file_count": 1,
+                "size_bytes": root_stat.st_size
+            }
+
+            largest_files.append({
+                "name": path.name,
+                "path": str(path),
+                "size_bytes": root_stat.st_size,
+                "size_human": human_size(root_stat.st_size)
+            })
+
+        elif path.is_dir():
+            stack = [path]
+
+            while stack:
+                current = stack.pop()
+
+                try:
+                    with os.scandir(current) as entries:
+                        for entry in entries:
+                            candidate = Path(entry.path)
+
+                            try:
+                                if entry.is_symlink() or is_excluded(candidate):
+                                    continue
+
+                                st = entry.stat(follow_symlinks=False)
+
+                                relative = candidate.relative_to(path)
+                                child_name = relative.parts[0]
+
+                                bucket = child_stats.setdefault(
+                                    child_name,
+                                    {
+                                        "name": child_name,
+                                        "size_bytes": 0,
+                                        "file_count": 0,
+                                        "directory_count": 0
+                                    }
+                                )
+
+                                if entry.is_dir(follow_symlinks=False):
+                                    directory_count += 1
+
+                                    if len(relative.parts) == 1:
+                                        bucket["directory_count"] += 1
+
+                                    stack.append(candidate)
+
+                                elif entry.is_file(follow_symlinks=False):
+                                    size = st.st_size
+
+                                    total_bytes += size
+                                    file_count += 1
+
+                                    bucket["size_bytes"] += size
+                                    bucket["file_count"] += 1
+
+                                    ext = get_extension(candidate)
+                                    ext_item = extension_stats.setdefault(
+                                        ext,
+                                        {"file_count": 0, "size_bytes": 0}
+                                    )
+
+                                    ext_item["file_count"] += 1
+                                    ext_item["size_bytes"] += size
+
+                                    largest_files.append({
+                                        "name": candidate.name,
+                                        "path": str(candidate),
+                                        "size_bytes": size,
+                                        "size_human": human_size(size)
+                                    })
+
+                                    largest_files.sort(
+                                        key=lambda x: x["size_bytes"],
+                                        reverse=True
+                                    )
+                                    del largest_files[top_n:]
+
+                            except OSError as exc:
+                                errors.append({
+                                    "path": str(candidate),
+                                    "error": str(exc)
+                                })
+
+                except OSError as exc:
+                    errors.append({
+                        "path": str(current),
+                        "error": str(exc)
+                    })
+
+    except OSError as exc:
+        return {
+            "path": str(path),
+            "error": str(exc)
+        }
+
+    largest_children = sorted(
+        child_stats.values(),
+        key=lambda x: x["size_bytes"],
+        reverse=True
+    )[:top_n]
+
+    for item in largest_children:
+        item["size_human"] = human_size(item["size_bytes"])
+
+    largest_extensions = sorted(
+        [
+            {
+                "extension": ext,
+                **data,
+                "size_human": human_size(data["size_bytes"])
+            }
+            for ext, data in extension_stats.items()
+        ],
+        key=lambda x: x["size_bytes"],
+        reverse=True
+    )[:top_n]
+
+    return {
+        "path": str(path),
+        "total_size_bytes": total_bytes,
+        "total_size_human": human_size(total_bytes),
+        "file_count": file_count,
+        "directory_count": directory_count,
+        "largest_children": largest_children,
+        "extensions": largest_extensions,
+        "largest_files": largest_files,
+        "scan_error_count": len(errors),
+        "scan_errors": errors[:20]
+    }
 
 
 def human_size(n: int) -> str:
@@ -226,13 +387,15 @@ def scan() -> tuple[list[Finding], list[ScanError], list[dict], list[dict]]:
     errors = [ScanError(path, err) for path, err in sorted(error_set)]
     return findings, errors, app_inventory(), root_summary
 
+
 def write_reports(
     findings: list[Finding],
     errors: list[ScanError],
     apps: list[dict],
     roots: list[dict],
     diagnostics: dict,
-    out_dir: Path
+    out_dir: Path,
+    deep_analysis: dict
 ) -> tuple[Path, Path]:
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -242,7 +405,6 @@ def write_reports(
     jp = out_dir / f"maccleaner-report-{stamp}.json"
     cp = out_dir / f"maccleaner-report-{stamp}.csv"
 
-    # Only large findings are included in detailed reports.
     display_findings = [
         item for item in findings
         if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
@@ -261,6 +423,8 @@ def write_reports(
 
         "root_summary": roots,
         "findings": [asdict(x) for x in display_findings],
+        "deep_analysis": deep_analysis,
+
         "errors": [asdict(x) for x in errors],
         "installed_apps": apps,
         "storage_diagnostics": diagnostics
@@ -276,11 +440,11 @@ def write_reports(
     with cp.open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
-        writer.writerows(
-            asdict(item) for item in display_findings
-        )
+        writer.writerows(asdict(x) for x in display_findings)
 
     return jp, cp
+
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -308,14 +472,24 @@ def main() -> int:
     )
 
     findings, errors, apps, roots = scan()
-
     diagnostics = storage_diagnostics()
 
-    # Filter only for display. The complete scan remains unchanged.
     display_findings = [
         item for item in findings
         if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
     ]
+
+    print(f"Analyzing {len(display_findings)} large findings...")
+
+    deep_analysis = {}
+
+    for index, item in enumerate(display_findings, start=1):
+        print(
+            f"  [{index}/{len(display_findings)}] "
+            f"{Path(item.path).name}"
+        )
+
+        deep_analysis[item.path] = deep_analyze(Path(item.path))
 
     jp, cp = write_reports(
         findings,
@@ -323,10 +497,10 @@ def main() -> int:
         apps,
         roots,
         diagnostics,
-        Path(args.output)
+        Path(args.output),
+        deep_analysis
     )
 
-    # Classification totals use ALL findings, not filtered findings.
     totals: dict[str, int] = {}
     counts: dict[str, int] = {}
 
@@ -334,13 +508,12 @@ def main() -> int:
         totals[item.classification] = (
             totals.get(item.classification, 0) + item.size_bytes
         )
-
         counts[item.classification] = (
             counts.get(item.classification, 0) + 1
         )
 
     print(
-        f"Installed app bundles: {len(apps)} | "
+        f"\nInstalled app bundles: {len(apps)} | "
         f"Total findings: {len(findings)} | "
         f"Displayed findings: {len(display_findings)} | "
         f"Unique scan errors: {len(errors)}"
@@ -351,60 +524,48 @@ def main() -> int:
         f"{human_size(MIN_DISPLAY_SIZE_BYTES)}"
     )
 
-    print("\nLargest scanned Library/Developer roots:")
+    print("\nDeep Analysis Results:")
 
-    for item in sorted(
-        roots,
-        key=lambda x: x["size_bytes"],
-        reverse=True
-    )[:12]:
+    for item in display_findings:
+        result = deep_analysis[item.path]
 
-        print(
-            f"  {human_size(item['size_bytes']):>12}  "
-            f"{item['path']}"
-        )
+        if "error" in result:
+            print(f"\n{Path(item.path).name}: {result['error']}")
+            continue
 
-    print("\nLarge storage findings:")
+        print(f"\n{'=' * 70}")
+        print(f"ITEM: {Path(item.path).name}")
+        print(f"PATH: {item.path}")
+        print(f"TOTAL SIZE: {result['total_size_human']}")
+        print(f"FILES: {result['file_count']}")
+        print(f"DIRECTORIES: {result['directory_count']}")
+        print(f"ANALYSIS ERRORS: {result['scan_error_count']}")
 
-    if display_findings:
-        item_width = max(
-            20,
-            min(35, max(len(Path(x.path).name) for x in display_findings))
-        )
+        print("\nLargest subfolders:")
 
-        group_width = max(
-            20,
-            min(28, max(len(x.root_group) for x in display_findings))
-        )
-
-        header = (
-            f"{'ITEM':<{item_width}} "
-            f"{'GROUP':<{group_width}} "
-            f"{'SIZE':>12} "
-            f"{'AGE (DAYS)':>12}"
-        )
-
-        print(header)
-        print("-" * len(header))
-
-        for item in display_findings:
-            name = Path(item.path).name
-
-            age = (
-                str(item.age_days)
-                if item.age_days is not None
-                else "Unknown"
-            )
-
+        for child in result["largest_children"][:5]:
             print(
-                f"{name:<{item_width}} "
-                f"{item.root_group:<{group_width}} "
-                f"{human_size(item.size_bytes):>12} "
-                f"{age:>12}"
+                f"  {child['size_human']:>12}  "
+                f"{child['name']} "
+                f"({child['file_count']} files)"
             )
 
-    else:
-        print("No findings above the minimum display size.")
+        print("\nLargest file types:")
+
+        for ext in result["extensions"][:5]:
+            print(
+                f"  {ext['size_human']:>12}  "
+                f"{ext['extension']} "
+                f"({ext['file_count']} files)"
+            )
+
+        print("\nLargest files:")
+
+        for file in result["largest_files"][:5]:
+            print(
+                f"  {file['size_human']:>12}  "
+                f"{file['path']}"
+            )
 
     print("\nClassification totals (all findings):")
 
@@ -419,11 +580,13 @@ def main() -> int:
     print(f"CSV report:  {cp}")
 
     print(
-        "\nIMPORTANT: All findings are review-only or protected. "
-        "Nothing is marked safe to delete."
+        "\nIMPORTANT: READ-ONLY ANALYSIS. "
+        "No files were deleted or modified."
     )
 
     return 0
+
+    
 
 if __name__ == "__main__":
     raise SystemExit(main())
