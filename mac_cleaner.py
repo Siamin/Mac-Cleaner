@@ -155,30 +155,20 @@ def normalise_path(path: Path) -> Path:
 
 
 def is_excluded(path: Path) -> bool:
-    """
-    Return True when a path belongs to an explicitly excluded location.
-    """
+    path_str = os.path.abspath(os.fspath(path))
 
-    try:
-        resolved = normalise_path(path)
-    except Exception:
-        resolved = path
+    parts = Path(path_str).parts
+
+    if any(part in EXCLUDED_NAMES for part in parts):
+        return True
 
     for prefix in EXCLUDED_PREFIXES:
-        try:
-            prefix_resolved = normalise_path(prefix)
+        prefix_str = os.path.abspath(os.fspath(prefix))
 
-            if (
-                resolved == prefix_resolved
-                or prefix_resolved in resolved.parents
-            ):
-                return True
-
-        except (OSError, RuntimeError):
-            continue
-
-    for part in path.parts:
-        if part.lower() in EXCLUDED_NAMES:
+        if (
+            path_str == prefix_str
+            or path_str.startswith(prefix_str + os.sep)
+        ):
             return True
 
     return False
