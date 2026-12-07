@@ -1,4 +1,4 @@
-# MacCleaner 0.3 — macOS Storage Analyzer
+# MacCleaner 0.5 — macOS Storage Analyzer
 
 A conservative, **read-only** Python tool to investigate macOS System Data. It is designed to identify where storage is being used before any cleanup is considered.
 

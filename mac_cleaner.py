@@ -19,7 +19,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.4"
+VERSION = "0.5"
 HOME = Path.home()
 DAY = 86400
 MIN_DISPLAY_SIZE_BYTES = 200 * 1024 * 1024
@@ -74,6 +74,186 @@ class ScanError:
     error: str
 
 
+
+def installed_app_inventory():
+    """
+    Build an inventory of installed macOS .app bundles.
+    Read-only: reads bundle Info.plist files only.
+    """
+    import plistlib
+
+    roots = [
+        "/Applications",
+        os.path.expanduser("~/Applications"),
+        "/System/Applications",
+        "/System/Applications/Utilities",
+    ]
+
+    apps = []
+    seen_paths = set()
+
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+
+        for current, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [
+                d for d in dirs
+                if not os.path.islink(os.path.join(current, d))
+            ]
+
+            # An .app is a bundle. Do not descend into its internal folders.
+            app_dirs = [d for d in dirs if d.lower().endswith(".app")]
+
+            for app_dir in app_dirs:
+                app_path = os.path.join(current, app_dir)
+
+                if app_path in seen_paths:
+                    continue
+                seen_paths.add(app_path)
+
+                plist_path = os.path.join(
+                    app_path, "Contents", "Info.plist"
+                )
+
+                try:
+                    with open(plist_path, "rb") as file:
+                        info = plistlib.load(file)
+
+                    apps.append({
+                        "name": (
+                            info.get("CFBundleDisplayName")
+                            or info.get("CFBundleName")
+                            or app_dir[:-4]
+                        ),
+                        "bundle_id": info.get("CFBundleIdentifier"),
+                        "path": app_path,
+                        "version": info.get("CFBundleShortVersionString"),
+                    })
+
+                except (OSError, plistlib.InvalidFileException, ValueError):
+                    apps.append({
+                        "name": app_dir[:-4],
+                        "bundle_id": None,
+                        "path": app_path,
+                        "version": None,
+                    })
+
+                # Do not descend inside this app bundle.
+                dirs.remove(app_dir)
+
+    return apps
+
+
+def _normalise_app_name(value):
+    """Normalise names for conservative name matching."""
+    return "".join(
+        char.lower() for char in str(value)
+        if char.isalnum()
+    )
+
+
+def match_installed_apps(folder_name, apps):
+    """
+    Match a folder against installed app names and bundle identifiers.
+    Returns matching app records; does not infer that unmatched data is safe.
+    """
+    folder = _normalise_app_name(folder_name)
+    matches = []
+
+    for app in apps:
+        app_name = _normalise_app_name(app.get("name") or "")
+        bundle_id = _normalise_app_name(app.get("bundle_id") or "")
+
+        if not folder:
+            continue
+
+        if folder == app_name or folder == bundle_id:
+            matches.append(app)
+
+    return matches
+
+
+def classify_application_relation(path, apps):
+    """
+    Return an application-presence status for a scanned folder.
+    A missing match is deliberately NOT labelled as safe to delete.
+    """
+    name = os.path.basename(os.path.normpath(path))
+    matches = match_installed_apps(name, apps)
+
+    if matches:
+        return {
+            "status": "installed_app_found",
+            "label": "اپلیکیشن نصب‌شده پیدا شد",
+            "matches": matches,
+            "user_message": (
+                "این پوشه با یک اپلیکیشن نصب‌شده مرتبط است. "
+                "حذف آن فقط پس از بررسی و تأیید کاربر مجاز است."
+            ),
+            "deletion_recommendation": "requires_user_approval",
+        }
+
+    # macOS-owned identifiers are not treated as orphaned applications.
+    if name.startswith("com.apple."):
+        return {
+            "status": "system_component",
+            "label": "مؤلفهٔ سیستمی macOS",
+            "matches": [],
+            "user_message": (
+                "این پوشه به یک مؤلفهٔ سیستمی اپل شباهت دارد؛ "
+                "حذف آن پیشنهاد نمی‌شود."
+            ),
+            "deletion_recommendation": "do_not_recommend",
+        }
+
+    return {
+        "status": "not_found_in_app_inventory",
+        "label": "اپلیکیشن مرتبط پیدا نشد",
+        "matches": [],
+        "user_message": (
+            "اپلیکیشن مرتبط در مسیرهای بررسی‌شده پیدا نشد. "
+            "ممکن است این پوشه باقی‌ماندهٔ نصب قبلی باشد. "
+            "پیش از حذف، محتوای آن را بررسی کنید؛ "
+            "پیدا نشدن اپلیکیشن به معنی بی‌ارزش بودن اطلاعات نیست."
+        ),
+        "deletion_recommendation": "user_review_required",
+    }
+
+
+def build_application_mapping(findings, apps):
+    """Create an application-presence report for all displayed findings."""
+    mapping = []
+
+    for finding in findings:
+        relation = classify_application_relation(finding.path, apps)
+
+        mapping.append({
+            "path": finding.path,
+            "size_bytes": finding.size_bytes,
+            "application_check": relation,
+        })
+
+    return mapping
+
+
+def print_application_mapping(mapping):
+    print("\nAPPLICATION PRESENCE CHECK")
+    print("=" * 100)
+
+    for item in mapping:
+        relation = item["application_check"]
+
+        print(f"\n{human_size(item['size_bytes']):>10}  {item['path']}")
+        print(f"  Status: {relation['label']}")
+        print(f"  Advice: {relation['user_message']}")
+
+        for app in relation["matches"]:
+            print(
+                f"  Matched app: {app['name']} "
+                f"| Bundle ID: {app['bundle_id']} "
+                f"| Path: {app['path']}"
+            )
 
 def deep_analyze(path: Path, top_n: int = 10) -> dict:
     """Read-only deep analysis of one finding. Never follows symlinks."""
@@ -445,6 +625,34 @@ def write_reports(
     return jp, cp
 
 
+def write_application_report(mapping, apps):
+    import json
+    from datetime import datetime
+
+    report_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)),
+        "MacCleaner-Reports",
+    )
+    os.makedirs(report_dir, exist_ok=True)
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    report_path = os.path.join(
+        report_dir,
+        f"maccleaner-app-mapping-{timestamp}.json",
+    )
+
+    report = {
+        "version": VERSION,
+        "generated_at": datetime.now().isoformat(),
+        "mode": "READ_ONLY",
+        "installed_app_count": len(apps),
+        "findings": mapping,
+    }
+
+    with open(report_path, "w", encoding="utf-8") as file:
+        json.dump(report, file, ensure_ascii=False, indent=2)
+
+    print(f"\nApplication mapping report: {report_path}")
 
 def main() -> int:
     parser = argparse.ArgumentParser(
@@ -503,6 +711,8 @@ def main() -> int:
 
     totals: dict[str, int] = {}
     counts: dict[str, int] = {}
+
+    write_application_report(application_mapping, installed_apps)
 
     for item in findings:
         totals[item.classification] = (
@@ -568,6 +778,21 @@ def main() -> int:
             )
 
     print("\nClassification totals (all findings):")
+
+
+    installed_apps = installed_app_inventory()
+
+    application_mapping = build_application_mapping(
+        display_findings,
+        installed_apps,
+    )
+
+    print(
+        f"\nInstalled app bundles detected: {len(installed_apps)}"
+    )
+
+    print_application_mapping(application_mapping)
+
 
     for key in sorted(totals):
         print(
