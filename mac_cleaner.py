@@ -152,59 +152,82 @@ def _normalise_app_name(value):
         if char.isalnum()
     )
 
+APP_NAME_ALIASES = {
+    "chrome": {"googlechrome"},
+    "code": {"visualstudiocode"},
+    "telegramdesktop": {"telegram"},
+    "telegram": {"telegramdesktop"},
+    "androidstudio": {
+        "androidstudio",
+        "androidstudio2024",
+        "androidstudio2025",
+        "androidstudio2023",
+    },
+}
+
 
 def match_installed_apps(folder_name, apps):
-    """
-    Match a folder against installed app names and bundle identifiers.
-    Returns matching app records; does not infer that unmatched data is safe.
-    """
+    """Match exact app names, bundle IDs, and conservative known aliases."""
     folder = _normalise_app_name(folder_name)
+    if not folder:
+        return []
+
+    accepted_names = {folder}
+    accepted_names.update(APP_NAME_ALIASES.get(folder, set()))
+
     matches = []
 
     for app in apps:
         app_name = _normalise_app_name(app.get("name") or "")
         bundle_id = _normalise_app_name(app.get("bundle_id") or "")
 
-        if not folder:
-            continue
-
-        if folder == app_name or folder == bundle_id:
+        if app_name in accepted_names or bundle_id == folder:
             matches.append(app)
 
     return matches
 
 
 def classify_application_relation(path, apps):
-    """
-    Return an application-presence status for a scanned folder.
-    A missing match is deliberately NOT labelled as safe to delete.
-    """
-    name = os.path.basename(os.path.normpath(path))
+    """Classify app presence without treating an unmatched folder as disposable."""
+    name = Path(path).name
     matches = match_installed_apps(name, apps)
 
     if matches:
         return {
             "status": "installed_app_found",
-            "label": "اپلیکیشن نصب‌شده پیدا شد",
+            "label": "اپلیکیشن مرتبط نصب است",
             "matches": matches,
             "user_message": (
-                "این پوشه با یک اپلیکیشن نصب‌شده مرتبط است. "
-                "حذف آن فقط پس از بررسی و تأیید کاربر مجاز است."
+                "اپلیکیشن مرتبط در سیستم پیدا شد. "
+                "این اطلاعات ممکن است مورد استفادهٔ اپلیکیشن باشد؛ "
+                "حذف فقط با تأیید کاربر."
             ),
             "deletion_recommendation": "requires_user_approval",
         }
 
-    # macOS-owned identifiers are not treated as orphaned applications.
-    if name.startswith("com.apple."):
+    if name.lower().startswith("com.apple."):
         return {
             "status": "system_component",
-            "label": "مؤلفهٔ سیستمی macOS",
+            "label": "مؤلفهٔ سیستمی اپل",
             "matches": [],
             "user_message": (
-                "این پوشه به یک مؤلفهٔ سیستمی اپل شباهت دارد؛ "
+                "این مورد به یک مؤلفهٔ سیستمی اپل مربوط است. "
                 "حذف آن پیشنهاد نمی‌شود."
             ),
             "deletion_recommendation": "do_not_recommend",
+        }
+
+    if name in {"CoreSimulator", "CommandLineTools"}:
+        return {
+            "status": "developer_component",
+            "label": "ابزار توسعهٔ اپل",
+            "matches": [],
+            "user_message": (
+                "این پوشه مربوط به ابزارهای توسعهٔ اپل است. "
+                "وضعیت نصب Xcode یا ابزارهای توسعه به‌تنهایی "
+                "برای تشخیص قابل‌حذف بودن محتوای آن کافی نیست."
+            ),
+            "deletion_recommendation": "user_review_required",
         }
 
     return {
@@ -213,25 +236,44 @@ def classify_application_relation(path, apps):
         "matches": [],
         "user_message": (
             "اپلیکیشن مرتبط در مسیرهای بررسی‌شده پیدا نشد. "
-            "ممکن است این پوشه باقی‌ماندهٔ نصب قبلی باشد. "
-            "پیش از حذف، محتوای آن را بررسی کنید؛ "
-            "پیدا نشدن اپلیکیشن به معنی بی‌ارزش بودن اطلاعات نیست."
+            "ممکن است این داده‌ها باقی‌ماندهٔ یک نصب قبلی باشند. "
+            "می‌توانید آن‌ها را بررسی کنید و در صورت اطمینان "
+            "برای حذف انتخاب کنید؛ ابتدا اطلاعات شخصی و تنظیمات "
+            "را بررسی کنید."
         ),
         "deletion_recommendation": "user_review_required",
     }
 
 
-def build_application_mapping(findings, apps):
-    """Create an application-presence report for all displayed findings."""
+def build_application_mapping(findings, apps, deep_analysis=None):
+    """
+    Map each finding and its largest first-level subfolders to installed apps.
+    Missing matches are never considered proof of safe deletion.
+    """
+    deep_analysis = deep_analysis or {}
     mapping = []
 
     for finding in findings:
         relation = classify_application_relation(finding.path, apps)
+        subfolder_checks = []
+
+        details = deep_analysis.get(finding.path, {})
+        for child in details.get("largest_children", []):
+            child_relation = classify_application_relation(
+                child["name"], apps
+            )
+
+            subfolder_checks.append({
+                "name": child["name"],
+                "size_bytes": child["size_bytes"],
+                "application_check": child_relation,
+            })
 
         mapping.append({
             "path": finding.path,
             "size_bytes": finding.size_bytes,
             "application_check": relation,
+            "subfolder_checks": subfolder_checks,
         })
 
     return mapping
@@ -254,6 +296,20 @@ def print_application_mapping(mapping):
                 f"| Bundle ID: {app['bundle_id']} "
                 f"| Path: {app['path']}"
             )
+
+        for child in item["subfolder_checks"]:
+            child_relation = child["application_check"]
+
+            print(
+                f"    [{human_size(child['size_bytes'])}] "
+                f"{child['name']} -> {child_relation['label']}"
+            )
+
+            for app in child_relation["matches"]:
+                print(
+                    f"      Matched app: {app['name']} "
+                    f"| Bundle ID: {app['bundle_id']}"
+                )
 
 def deep_analyze(path: Path, top_n: int = 10) -> dict:
     """Read-only deep analysis of one finding. Never follows symlinks."""
@@ -439,30 +495,8 @@ def is_excluded(path: Path) -> bool:
 
 
 def app_inventory() -> list[dict]:
-    apps, seen = [], set()
-    for folder in APP_DIRS:
-        if not folder.is_dir():
-            continue
-        try:
-            entries = os.scandir(folder)
-        except OSError:
-            continue
-        with entries:
-            for entry in entries:
-                if not entry.name.endswith(".app") or not entry.is_dir(follow_symlinks=False):
-                    continue
-                app_path = Path(entry.path)
-                if str(app_path) in seen:
-                    continue
-                seen.add(str(app_path))
-                bundle_id = ""
-                try:
-                    with (app_path / "Contents/Info.plist").open("rb") as stream:
-                        bundle_id = str(plistlib.load(stream).get("CFBundleIdentifier", ""))
-                except (OSError, ValueError, plistlib.InvalidFileException):
-                    pass
-                apps.append({"name": app_path.stem, "path": str(app_path), "bundle_id": bundle_id})
-    return apps
+    """Return the full installed app inventory."""
+    return installed_app_inventory()
 
 
 def tree_stats(path: Path, errors: set[tuple[str, str]]) -> tuple[int, float]:
@@ -575,7 +609,8 @@ def write_reports(
     roots: list[dict],
     diagnostics: dict,
     out_dir: Path,
-    deep_analysis: dict
+    deep_analysis: dict,
+    application_mapping: list[dict]
 ) -> tuple[Path, Path]:
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -604,6 +639,7 @@ def write_reports(
         "root_summary": roots,
         "findings": [asdict(x) for x in display_findings],
         "deep_analysis": deep_analysis,
+        "application_mapping": application_mapping,
 
         "errors": [asdict(x) for x in errors],
         "installed_apps": apps,
@@ -699,6 +735,12 @@ def main() -> int:
 
         deep_analysis[item.path] = deep_analyze(Path(item.path))
 
+    application_mapping = build_application_mapping(
+        display_findings,
+        apps,
+        deep_analysis,
+    )
+
     jp, cp = write_reports(
         findings,
         errors,
@@ -706,13 +748,13 @@ def main() -> int:
         roots,
         diagnostics,
         Path(args.output),
-        deep_analysis
+        deep_analysis,
+        application_mapping,
     )
 
     totals: dict[str, int] = {}
     counts: dict[str, int] = {}
 
-    write_application_report(application_mapping, installed_apps)
 
     for item in findings:
         totals[item.classification] = (
@@ -779,20 +821,8 @@ def main() -> int:
 
     print("\nClassification totals (all findings):")
 
-
-    installed_apps = installed_app_inventory()
-
-    application_mapping = build_application_mapping(
-        display_findings,
-        installed_apps,
-    )
-
-    print(
-        f"\nInstalled app bundles detected: {len(installed_apps)}"
-    )
-
+    print(f"\nInstalled app bundles detected: {len(apps)}")
     print_application_mapping(application_mapping)
-
 
     for key in sorted(totals):
         print(
