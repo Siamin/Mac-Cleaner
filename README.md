@@ -1,69 +1,49 @@
-# MacCleaner (macOS) — Version 0.1
+# MacCleaner 0.2 — macOS Storage Analyzer
 
-A conservative, read-only Python scanner for macOS.
+A conservative, **read-only** Python tool to investigate macOS System Data. It is designed to identify where storage is being used before any cleanup is considered.
 
-## What this version does
+## Safety guarantees
 
-1. Inventories `.app` bundles in `/Applications`, `~/Applications`, and `/System/Applications`.
-2. Reads each app's `Contents/Info.plist` to collect its Bundle Identifier when available.
-3. Scans selected user Library folders for large data directories.
-4. Flags old cache trees for review (default: 30 days).
-5. Flags some app-like folders that do not match an installed app as *possible* leftovers.
-6. Protects sensitive locations and likely personal-data stores.
-7. Writes JSON and CSV reports.
-
-## What it deliberately does NOT do
-
-- It does not delete, move, rename, or modify any file.
-- It does not scan Desktop, Documents, Downloads, Pictures, Movies, Music, or project folders.
-- It does not follow symbolic links.
-- It does not use `sudo`.
-- It does not claim that a folder is safe to delete just because its app is absent or its cache is old.
-
-App ownership detection is inherently imperfect. A folder may belong to a helper, shared runtime, plugin, or app whose name differs from its folder. Therefore, possible leftovers are marked `REVIEW_POSSIBLE_ORPHAN`, never automatically deleted.
+- Never deletes, moves, renames, or edits scanned files.
+- Never labels a folder as an orphan only because its app is not currently installed.
+- Never marks any item as safe to delete.
+- Does not scan Desktop, Documents, Downloads, Pictures, Movies, Music, or arbitrary project folders.
+- Does not follow symbolic links and does not use `sudo`.
+- Keeps Application Support, Containers, Group Containers, Preferences, and most Developer data protected/review-only.
+- Reads APFS and Time Machine snapshot information using read-only macOS commands.
 
 ## Requirements
 
-- macOS
+- macOS 12 or later recommended
 - Python 3.10+
-- No third-party Python packages required
-
-Check Python:
-
-```bash
-python3 --version
-```
+- No third-party Python packages
 
 ## Run
-
-Extract the ZIP, open Terminal, and go to the extracted folder:
 
 ```bash
 cd ~/Downloads/MacCleaner
 python3 mac_cleaner.py
 ```
 
-To include selected system-wide `/Library` locations:
-
-```bash
-python3 mac_cleaner.py --include-system
-```
-
-To use a different cache age threshold, for example 60 days:
-
-```bash
-python3 mac_cleaner.py --old-days 60
-```
-
-Reports are saved to `MacCleaner-Reports` in the current directory. You can change this:
+Optional report directory:
 
 ```bash
 python3 mac_cleaner.py --output ~/Desktop/MacCleaner-Reports
 ```
 
-## Important
+Do **not** run with `sudo`. Permission errors are expected for protected macOS areas. The tool intentionally does not bypass macOS privacy protections.
 
-Run the scanner normally as your macOS user. Do not run it with `sudo`.
-The first scan may take a while. Permission errors are expected for some protected macOS locations and are recorded in the report.
+## What is measured
 
-Do not delete anything based only on the report. Send the JSON report back for review; the next stage can improve app ownership matching and then add an explicit, reversible Trash workflow.
+The report includes top-level size breakdowns for selected user/system Library roots, including Application Support, Caches, Containers, Group Containers, Logs, HTTPStorages, WebKit, and Developer folders. It also records installed `.app` bundles and read-only diagnostics from `df`, `diskutil apfs list`, and `tmutil listlocalsnapshots /`.
+
+Each finding is review-only or protected. Cache age is not treated as proof that data is disposable. Xcode Archives, simulator data, app containers, browser data, messaging data, databases, and personal content must be preserved unless separately reviewed and explicitly approved by the user.
+
+## Reports
+
+Two files are written to `MacCleaner-Reports`:
+
+- JSON: full details and storage diagnostics
+- CSV: findings suitable for sorting/filtering
+
+Send the JSON report for analysis. No cleanup function exists in this version.

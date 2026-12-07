@@ -1,1 +1,1 @@
-# Python standard library only; no dependencies.
+# No third-party dependencies. Python standard library only.
