@@ -1,10 +1,17 @@
 #!/usr/bin/env python3
-"""MacCleaner 0.2 — conservative, read-only macOS storage analyzer.
-
-This tool inventories selected Library/Developer locations and storage metadata.
-It NEVER deletes, moves, renames, or modifies scanned files. It does not infer
-that a folder is orphaned merely because its app bundle is not installed.
 """
+MacCleaner 0.6 — read-only macOS full-storage analyzer.
+
+Scans accessible storage paths recursively from the filesystem root.
+Includes user folders, applications, libraries, projects, and mounted
+external volumes.
+
+The scanner reads filesystem metadata only. It never reads file contents
+for analysis and never deletes, moves, renames, or modifies scanned files.
+
+Run without sudo.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -15,48 +22,97 @@ import plistlib
 import platform
 import subprocess
 import time
+
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "0.5"
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+VERSION = "0.6"
+
 HOME = Path.home()
 DAY = 86400
+
 MIN_DISPLAY_SIZE_BYTES = 200 * 1024 * 1024
+DEEP_ANALYSIS_TOP_N = 10
 
-# Roots are deliberately narrow. Personal folders (Desktop, Documents,
-# Downloads, Photos, Movies, Music and arbitrary project folders) are excluded.
-SCAN_ROOTS: list[tuple[str, Path, str]] = [
-    ("USER_APPLICATION_SUPPORT", HOME / "Library/Application Support", "PROTECTED_REVIEW"),
-    ("USER_CACHES", HOME / "Library/Caches", "CACHE_REVIEW_ONLY"),
-    ("USER_PREFERENCES", HOME / "Library/Preferences", "PROTECTED_REVIEW"),
-    ("USER_LOGS", HOME / "Library/Logs", "LOG_REVIEW_ONLY"),
-    ("USER_SAVED_STATE", HOME / "Library/Saved Application State", "PROTECTED_REVIEW"),
-    ("USER_CONTAINERS", HOME / "Library/Containers", "PROTECTED_REVIEW"),
-    ("USER_GROUP_CONTAINERS", HOME / "Library/Group Containers", "PROTECTED_REVIEW"),
-    ("USER_HTTPSTORAGES", HOME / "Library/HTTPStorages", "CACHE_REVIEW_ONLY"),
-    ("USER_WEBKIT", HOME / "Library/WebKit", "CACHE_REVIEW_ONLY"),
-    ("USER_DEVELOPER", HOME / "Library/Developer", "DEVELOPER_REVIEW"),
-    ("SYSTEM_APPLICATION_SUPPORT", Path("/Library/Application Support"), "PROTECTED_REVIEW"),
-    ("SYSTEM_CACHES", Path("/Library/Caches"), "CACHE_REVIEW_ONLY"),
-    ("SYSTEM_PREFERENCES", Path("/Library/Preferences"), "PROTECTED_REVIEW"),
-    ("SYSTEM_LOGS", Path("/Library/Logs"), "LOG_REVIEW_ONLY"),
-    ("SYSTEM_DEVELOPER", Path("/Library/Developer"), "DEVELOPER_REVIEW"),
+# Scan the filesystem root.
+SCAN_ROOT = Path("/")
+
+# Maximum number of largest findings to deep-analyze.
+MAX_DEEP_ANALYSIS_ITEMS = 30
+
+APP_DIRS = [
+    Path("/Applications"),
+    HOME / "Applications",
+    Path("/System/Applications"),
+    Path("/System/Applications/Utilities"),
 ]
-APP_DIRS = [Path("/Applications"), HOME / "Applications", Path("/System/Applications"), Path("/System/Applications/Utilities")]
 
-# Explicit exclusions: never inspect these data stores or OS internals.
+# Sensitive locations are excluded from traversal.
+# This protects private application databases and personal records.
 EXCLUDED_NAMES = {
-    "keychains", "keychain", "mail", "messages", "safari", "mobile documents",
-    "clouddocs", "cloudstorage", "addressbook", "calendars", "photos", "health",
-    "homekit", "callhistorytransactions", "knowledge", "fileprovider",
+    "keychains",
+    "keychain",
+    "mail",
+    "messages",
+    "safari",
+    "mobile documents",
+    "clouddocs",
+    "cloudstorage",
+    "addressbook",
+    "calendars",
+    "photos",
+    "health",
+    "homekit",
+    "callhistorytransactions",
+    "knowledge",
+    "fileprovider",
 }
+
+# macOS virtual/system-managed paths that should not be recursively scanned.
 EXCLUDED_PREFIXES = [
-    Path("/System"), Path("/private/var/db"), Path("/private/var/vm"),
-    Path("/private/var/folders"), Path("/Library/Keychains"),
-    HOME / "Library/Keychains", HOME / "Library/Mail", HOME / "Library/Messages",
-    HOME / "Library/Photos", HOME / "Library/Mobile Documents",
+    Path("/dev"),
+    Path("/proc"),
+    Path("/net"),
+    Path("/Network"),
+
+    # APFS Data is exposed through macOS firmlinks in normal paths.
+    # Scanning it separately can double-count the same data.
+    Path("/System/Volumes/Data"),
+
+    # Internal APFS support volumes.
+    Path("/System/Volumes/Preboot"),
+    Path("/System/Volumes/Recovery"),
+    Path("/System/Volumes/Update"),
+    Path("/System/Volumes/VM"),
+    Path("/System/Volumes/iSCPreboot"),
+
+    # Sensitive system databases and virtual memory.
+    Path("/private/var/db"),
+    Path("/private/var/vm"),
+
+    # Sensitive user data.
+    HOME / "Library/Keychains",
+    HOME / "Library/Mail",
+    HOME / "Library/Messages",
+    HOME / "Library/Photos",
+    HOME / "Library/Mobile Documents",
 ]
+
+# These are not treated as ordinary application data.
+SYSTEM_COMPONENT_PREFIXES = (
+    "com.apple.",
+)
+
+
+# ============================================================
+# DATA MODELS
+# ============================================================
 
 @dataclass
 class Finding:
@@ -68,52 +124,134 @@ class Finding:
     age_days: int | None
     reason: str
 
+
 @dataclass
 class ScanError:
     path: str
     error: str
 
 
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
 
-def installed_app_inventory():
-    """
-    Build an inventory of installed macOS .app bundles.
-    Read-only: reads bundle Info.plist files only.
-    """
-    import plistlib
+def human_size(number: int | float) -> str:
+    value = float(number)
 
-    roots = [
-        "/Applications",
-        os.path.expanduser("~/Applications"),
-        "/System/Applications",
-        "/System/Applications/Utilities",
-    ]
+    for unit in ("B", "KB", "MB", "GB", "TB", "PB"):
+        if value < 1024 or unit == "PB":
+            return f"{value:.2f} {unit}"
+
+        value /= 1024
+
+    return f"{value:.2f} PB"
+
+
+def normalise_path(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return path
+
+
+def is_excluded(path: Path) -> bool:
+    """
+    Return True when a path belongs to an explicitly excluded location.
+    """
+
+    try:
+        resolved = normalise_path(path)
+    except Exception:
+        resolved = path
+
+    for prefix in EXCLUDED_PREFIXES:
+        try:
+            prefix_resolved = normalise_path(prefix)
+
+            if (
+                resolved == prefix_resolved
+                or prefix_resolved in resolved.parents
+            ):
+                return True
+
+        except (OSError, RuntimeError):
+            continue
+
+    for part in path.parts:
+        if part.lower() in EXCLUDED_NAMES:
+            return True
+
+    return False
+
+
+def format_timestamp(timestamp: float) -> str:
+    if not timestamp:
+        return "unknown"
+
+    try:
+        return datetime.fromtimestamp(
+            timestamp
+        ).astimezone().isoformat(timespec="seconds")
+
+    except (OSError, OverflowError, ValueError):
+        return "unknown"
+
+
+def age_in_days(timestamp: float) -> int | None:
+    if not timestamp:
+        return None
+
+    return max(0, int((time.time() - timestamp) / DAY))
+
+
+# ============================================================
+# APPLICATION INVENTORY
+# ============================================================
+
+def installed_app_inventory() -> list[dict]:
+    """
+    Inventory installed .app bundles in common macOS application roots.
+
+    This inventory is separate from the storage scan.
+    """
 
     apps = []
     seen_paths = set()
 
-    for root in roots:
-        if not os.path.isdir(root):
+    for root in APP_DIRS:
+        if not root.is_dir():
             continue
 
-        for current, dirs, files in os.walk(root, followlinks=False):
+        for current, dirs, files in os.walk(
+            root,
+            followlinks=False,
+        ):
             dirs[:] = [
-                d for d in dirs
-                if not os.path.islink(os.path.join(current, d))
+                directory
+                for directory in dirs
+                if not os.path.islink(
+                    os.path.join(current, directory)
+                )
             ]
 
-            # An .app is a bundle. Do not descend into its internal folders.
-            app_dirs = [d for d in dirs if d.lower().endswith(".app")]
+            app_dirs = [
+                directory
+                for directory in dirs
+                if directory.lower().endswith(".app")
+            ]
 
             for app_dir in app_dirs:
                 app_path = os.path.join(current, app_dir)
 
                 if app_path in seen_paths:
                     continue
+
                 seen_paths.add(app_path)
 
                 plist_path = os.path.join(
-                    app_path, "Contents", "Info.plist"
+                    app_path,
+                    "Contents",
+                    "Info.plist",
                 )
 
                 try:
@@ -126,12 +264,20 @@ def installed_app_inventory():
                             or info.get("CFBundleName")
                             or app_dir[:-4]
                         ),
-                        "bundle_id": info.get("CFBundleIdentifier"),
+                        "bundle_id": info.get(
+                            "CFBundleIdentifier"
+                        ),
                         "path": app_path,
-                        "version": info.get("CFBundleShortVersionString"),
+                        "version": info.get(
+                            "CFBundleShortVersionString"
+                        ),
                     })
 
-                except (OSError, plistlib.InvalidFileException, ValueError):
+                except (
+                    OSError,
+                    plistlib.InvalidFileException,
+                    ValueError,
+                ):
                     apps.append({
                         "name": app_dir[:-4],
                         "bundle_id": None,
@@ -139,128 +285,184 @@ def installed_app_inventory():
                         "version": None,
                     })
 
-                # Do not descend inside this app bundle.
+                # Do not recursively scan inside an app bundle
+                # during application inventory.
                 dirs.remove(app_dir)
 
     return apps
 
 
-def _normalise_app_name(value):
-    """Normalise names for conservative name matching."""
+def _normalise_app_name(value: str) -> str:
     return "".join(
-        char.lower() for char in str(value)
-        if char.isalnum()
+        character.lower()
+        for character in str(value)
+        if character.isalnum()
     )
 
-APP_NAME_ALIASES = {
-    "chrome": {"googlechrome"},
-    "code": {"visualstudiocode"},
-    "telegramdesktop": {"telegram"},
-    "telegram": {"telegramdesktop"},
-    "androidstudio": {
+
+APP_ALIAS_GROUPS = [
+    {
+        "googlechrome",
+        "chrome",
+    },
+    {
+        "visualstudiocode",
+        "code",
+    },
+    {
+        "telegram",
+        "telegramdesktop",
+    },
+    {
         "androidstudio",
+        "androidstudio2023",
         "androidstudio2024",
         "androidstudio2025",
-        "androidstudio2023",
     },
-}
+]
 
 
-def match_installed_apps(folder_name, apps):
-    """Match exact app names, bundle IDs, and conservative known aliases."""
-    folder = _normalise_app_name(folder_name)
-    if not folder:
-        return []
+def app_names_are_related(first: str, second: str) -> bool:
+    first = _normalise_app_name(first)
+    second = _normalise_app_name(second)
 
-    accepted_names = {folder}
-    accepted_names.update(APP_NAME_ALIASES.get(folder, set()))
+    if not first or not second:
+        return False
+
+    if first == second:
+        return True
+
+    for group in APP_ALIAS_GROUPS:
+        if first in group and second in group:
+            return True
+
+    # Android Studio data folders can contain version suffixes.
+    if (
+        first.startswith("androidstudio")
+        and second == "androidstudio"
+    ):
+        return True
+
+    if (
+        second.startswith("androidstudio")
+        and first == "androidstudio"
+    ):
+        return True
+
+    return False
+
+
+def match_installed_apps(
+    folder_name: str,
+    apps: list[dict],
+) -> list[dict]:
 
     matches = []
 
-    for app in apps:
-        app_name = _normalise_app_name(app.get("name") or "")
-        bundle_id = _normalise_app_name(app.get("bundle_id") or "")
+    normalized_folder = _normalise_app_name(folder_name)
 
-        if app_name in accepted_names or bundle_id == folder:
+    for app in apps:
+        app_name = app.get("name") or ""
+        bundle_id = app.get("bundle_id") or ""
+
+        normalized_bundle_id = _normalise_app_name(bundle_id)
+
+        if (
+            app_names_are_related(folder_name, app_name)
+            or normalized_bundle_id == normalized_folder
+        ):
             matches.append(app)
 
     return matches
 
 
-def classify_application_relation(path, apps):
-    """Classify app presence without treating an unmatched folder as disposable."""
+def classify_application_relation(
+    path: str,
+    apps: list[dict],
+) -> dict:
+
     name = Path(path).name
     matches = match_installed_apps(name, apps)
 
     if matches:
         return {
             "status": "installed_app_found",
-            "label": "اپلیکیشن مرتبط نصب است",
+            "label": "Installed application found",
             "matches": matches,
             "user_message": (
-                "اپلیکیشن مرتبط در سیستم پیدا شد. "
-                "این اطلاعات ممکن است مورد استفادهٔ اپلیکیشن باشد؛ "
-                "حذف فقط با تأیید کاربر."
+                "A related application was found. "
+                "This data may be used by that application. "
+                "Deletion requires explicit user approval."
             ),
             "deletion_recommendation": "requires_user_approval",
         }
 
-    if name.lower().startswith("com.apple."):
+    if name.startswith(SYSTEM_COMPONENT_PREFIXES):
         return {
             "status": "system_component",
-            "label": "مؤلفهٔ سیستمی اپل",
+            "label": "Apple system component",
             "matches": [],
             "user_message": (
-                "این مورد به یک مؤلفهٔ سیستمی اپل مربوط است. "
-                "حذف آن پیشنهاد نمی‌شود."
+                "This appears to be an Apple system component. "
+                "Deletion is not recommended."
             ),
             "deletion_recommendation": "do_not_recommend",
         }
 
-    if name in {"CoreSimulator", "CommandLineTools"}:
+    if name in {
+        "CoreSimulator",
+        "CommandLineTools",
+        "DerivedData",
+        "DocumentationCache",
+        "Archives",
+        "Devices",
+    }:
         return {
             "status": "developer_component",
-            "label": "ابزار توسعهٔ اپل",
+            "label": "Developer data or component",
             "matches": [],
             "user_message": (
-                "این پوشه مربوط به ابزارهای توسعهٔ اپل است. "
-                "وضعیت نصب Xcode یا ابزارهای توسعه به‌تنهایی "
-                "برای تشخیص قابل‌حذف بودن محتوای آن کافی نیست."
+                "This appears to be developer-related data. "
+                "Inspect its contents before considering cleanup."
             ),
             "deletion_recommendation": "user_review_required",
         }
 
     return {
         "status": "not_found_in_app_inventory",
-        "label": "اپلیکیشن مرتبط پیدا نشد",
+        "label": "No matching application found",
         "matches": [],
         "user_message": (
-            "اپلیکیشن مرتبط در مسیرهای بررسی‌شده پیدا نشد. "
-            "ممکن است این داده‌ها باقی‌ماندهٔ یک نصب قبلی باشند. "
-            "می‌توانید آن‌ها را بررسی کنید و در صورت اطمینان "
-            "برای حذف انتخاب کنید؛ ابتدا اطلاعات شخصی و تنظیمات "
-            "را بررسی کنید."
+            "No matching application was found in the checked "
+            "application inventory. This does not prove that the "
+            "data is orphaned or safe to delete. Inspect it first."
         ),
         "deletion_recommendation": "user_review_required",
     }
 
 
-def build_application_mapping(findings, apps, deep_analysis=None):
-    """
-    Map each finding and its largest first-level subfolders to installed apps.
-    Missing matches are never considered proof of safe deletion.
-    """
-    deep_analysis = deep_analysis or {}
+def build_application_mapping(
+    findings: list[Finding],
+    apps: list[dict],
+    deep_analysis: dict,
+) -> list[dict]:
+
     mapping = []
 
     for finding in findings:
-        relation = classify_application_relation(finding.path, apps)
+        relation = classify_application_relation(
+            finding.path,
+            apps,
+        )
+
         subfolder_checks = []
 
         details = deep_analysis.get(finding.path, {})
+
         for child in details.get("largest_children", []):
             child_relation = classify_application_relation(
-                child["name"], apps
+                child["name"],
+                apps,
             )
 
             subfolder_checks.append({
@@ -279,14 +481,18 @@ def build_application_mapping(findings, apps, deep_analysis=None):
     return mapping
 
 
-def print_application_mapping(mapping):
+def print_application_mapping(mapping: list[dict]) -> None:
     print("\nAPPLICATION PRESENCE CHECK")
     print("=" * 100)
 
     for item in mapping:
         relation = item["application_check"]
 
-        print(f"\n{human_size(item['size_bytes']):>10}  {item['path']}")
+        print(
+            f"\n{human_size(item['size_bytes']):>10}  "
+            f"{item['path']}"
+        )
+
         print(f"  Status: {relation['label']}")
         print(f"  Advice: {relation['user_message']}")
 
@@ -302,70 +508,441 @@ def print_application_mapping(mapping):
 
             print(
                 f"    [{human_size(child['size_bytes'])}] "
-                f"{child['name']} -> {child_relation['label']}"
+                f"{child['name']} -> "
+                f"{child_relation['label']}"
             )
 
-            for app in child_relation["matches"]:
-                print(
-                    f"      Matched app: {app['name']} "
-                    f"| Bundle ID: {app['bundle_id']}"
+
+# ============================================================
+# STORAGE CLASSIFICATION
+# ============================================================
+
+def classify_storage_path(path: Path) -> tuple[str, str, str]:
+    """
+    Classify top-level storage findings conservatively.
+    """
+
+    name = path.name.lower()
+
+    if name == "applications":
+        return (
+            "PROTECTED_APPLICATIONS",
+            "Installed applications and their resources; preserve",
+            "SYSTEM_STORAGE",
+        )
+
+    if name == "users":
+        return (
+            "PROTECTED_USER_DATA",
+            "User folders may contain personal files and projects; preserve",
+            "USER_STORAGE",
+        )
+
+    if name == "library":
+        return (
+            "PROTECTED_SYSTEM_DATA",
+            "System and application support data; inspect carefully",
+            "SYSTEM_STORAGE",
+        )
+
+    if name == "system":
+        return (
+            "PROTECTED_OS_DATA",
+            "macOS system files; do not recommend deletion",
+            "SYSTEM_STORAGE",
+        )
+
+    if name == "volumes":
+        return (
+            "EXTERNAL_AND_MOUNTED_STORAGE",
+            "Mounted volumes may contain personal or backup data; inspect",
+            "MOUNTED_STORAGE",
+        )
+
+    if name == "private":
+        return (
+            "PROTECTED_SYSTEM_DATA",
+            "Private system data; inspect carefully",
+            "SYSTEM_STORAGE",
+        )
+
+    if name == "usr":
+        return (
+            "PROTECTED_OS_DATA",
+            "Operating system and command-line resources; preserve",
+            "SYSTEM_STORAGE",
+        )
+
+    if name == "opt":
+        return (
+            "APPLICATION_AND_TOOL_DATA",
+            "Third-party applications and tools may be stored here",
+            "SYSTEM_STORAGE",
+        )
+
+    return (
+        "GENERAL_STORAGE_REVIEW",
+        "Storage contents require inspection before any cleanup",
+        "GENERAL_STORAGE",
+    )
+
+
+# ============================================================
+# FULL STORAGE SCANNER
+# ============================================================
+
+def scan_full_storage() -> tuple[
+    list[Finding],
+    list[ScanError],
+    list[dict],
+]:
+    """
+    Recursively scan accessible paths starting at /.
+
+    Each finding represents one immediate child of the filesystem root.
+    Nested paths are included in their parent finding's total.
+
+    Symlinks are never followed.
+    Directory identities are tracked to reduce duplicate traversal.
+    """
+
+    errors: set[tuple[str, str]] = set()
+
+    # Each first-level root gets one aggregate.
+    buckets: dict[str, dict] = {}
+
+    visited_directories: set[tuple[int, int]] = set()
+
+    stack: list[Path] = [SCAN_ROOT]
+
+    print("\nFULL STORAGE SCAN")
+    print("=" * 100)
+    print("Starting recursive metadata scan from filesystem root...")
+    print("This operation may take a long time.\n")
+
+    scanned_files = 0
+    scanned_directories = 0
+    skipped_symlinks = 0
+
+    while stack:
+        current = stack.pop()
+
+        try:
+            if is_excluded(current):
+                continue
+
+            current_stat = current.stat(
+                follow_symlinks=False
+            )
+
+            if current.is_symlink():
+                skipped_symlinks += 1
+                continue
+
+            if not current.is_dir():
+                continue
+
+            identity = (
+                current_stat.st_dev,
+                current_stat.st_ino,
+            )
+
+            if identity in visited_directories:
+                continue
+
+            visited_directories.add(identity)
+            scanned_directories += 1
+
+            if current == SCAN_ROOT:
+                relative_parts = ()
+            else:
+                try:
+                    relative_parts = current.relative_to(
+                        SCAN_ROOT
+                    ).parts
+                except ValueError:
+                    continue
+
+            if relative_parts:
+                bucket_name = relative_parts[0]
+                bucket_path = str(SCAN_ROOT / bucket_name)
+
+                bucket = buckets.setdefault(
+                    bucket_path,
+                    {
+                        "path": bucket_path,
+                        "size_bytes": 0,
+                        "file_count": 0,
+                        "directory_count": 0,
+                        "newest_mtime": 0.0,
+                    },
                 )
 
-def deep_analyze(path: Path, top_n: int = 10) -> dict:
-    """Read-only deep analysis of one finding. Never follows symlinks."""
+                bucket["directory_count"] += 1
+                bucket["newest_mtime"] = max(
+                    bucket["newest_mtime"],
+                    current_stat.st_mtime,
+                )
+
+            try:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        candidate = Path(entry.path)
+
+                        try:
+                            if entry.is_symlink():
+                                skipped_symlinks += 1
+                                continue
+
+                            if is_excluded(candidate):
+                                continue
+
+                            stat_result = entry.stat(
+                                follow_symlinks=False
+                            )
+
+                            if current == SCAN_ROOT:
+                                bucket_name = entry.name
+                                bucket_path = str(
+                                    SCAN_ROOT / bucket_name
+                                )
+
+                                bucket = buckets.setdefault(
+                                    bucket_path,
+                                    {
+                                        "path": bucket_path,
+                                        "size_bytes": 0,
+                                        "file_count": 0,
+                                        "directory_count": 0,
+                                        "newest_mtime": 0.0,
+                                    },
+                                )
+
+                                bucket["newest_mtime"] = max(
+                                    bucket["newest_mtime"],
+                                    stat_result.st_mtime,
+                                )
+
+                            if entry.is_dir(
+                                follow_symlinks=False
+                            ):
+                                stack.append(candidate)
+
+                            elif entry.is_file(
+                                follow_symlinks=False
+                            ):
+                                scanned_files += 1
+
+                                bucket["size_bytes"] += (
+                                    stat_result.st_size
+                                )
+
+                                bucket["file_count"] += 1
+
+                                bucket["newest_mtime"] = max(
+                                    bucket["newest_mtime"],
+                                    stat_result.st_mtime,
+                                )
+
+                        except OSError as exc:
+                            errors.add((
+                                str(candidate),
+                                str(exc),
+                            ))
+
+            except OSError as exc:
+                errors.add((
+                    str(current),
+                    str(exc),
+                ))
+
+        except OSError as exc:
+            errors.add((
+                str(current),
+                str(exc),
+            ))
+
+        if scanned_directories and scanned_directories % 10000 == 0:
+            print(
+                f"  Scanned directories: {scanned_directories:,} "
+                f"| Files: {scanned_files:,} "
+                f"| Errors: {len(errors):,}"
+            )
+
+    findings = []
+
+    for bucket_path, data in buckets.items():
+        path = Path(bucket_path)
+
+        classification, reason, group = (
+            classify_storage_path(path)
+        )
+
+        newest = data["newest_mtime"]
+
+        findings.append(
+            Finding(
+                root_group=group,
+                classification=classification,
+                path=bucket_path,
+                size_bytes=data["size_bytes"],
+                modified=format_timestamp(newest),
+                age_days=age_in_days(newest),
+                reason=reason,
+            )
+        )
+
+    findings.sort(
+        key=lambda item: item.size_bytes,
+        reverse=True,
+    )
+
+    root_summary = []
+
+    for bucket_path, data in sorted(
+        buckets.items(),
+        key=lambda item: item[1]["size_bytes"],
+        reverse=True,
+    ):
+        root_summary.append({
+            "path": bucket_path,
+            "size_bytes": data["size_bytes"],
+            "size_human": human_size(
+                data["size_bytes"]
+            ),
+            "file_count": data["file_count"],
+            "directory_count": data["directory_count"],
+        })
+
+    scan_metadata = {
+        "scan_root": str(SCAN_ROOT),
+        "scanned_files": scanned_files,
+        "scanned_directories": scanned_directories,
+        "skipped_symlinks": skipped_symlinks,
+        "unique_scan_errors": len(errors),
+        "excluded_prefixes": [
+            str(path) for path in EXCLUDED_PREFIXES
+        ],
+        "excluded_names": sorted(EXCLUDED_NAMES),
+        "scan_policy": (
+            "Read-only metadata scan; no file contents read; "
+            "no symlink traversal; no deletion or modification"
+        ),
+    }
+
+    print("\nFULL STORAGE SCAN COMPLETED")
+    print(f"Directories scanned: {scanned_directories:,}")
+    print(f"Files scanned:       {scanned_files:,}")
+    print(f"Symlinks skipped:    {skipped_symlinks:,}")
+    print(f"Scan errors:         {len(errors):,}")
+
+    scan_errors = [
+        ScanError(path, error)
+        for path, error in sorted(errors)
+    ]
+
+    return findings, scan_errors, root_summary, scan_metadata
+
+
+# ============================================================
+# DEEP ANALYSIS
+# ============================================================
+
+def deep_analyze(
+    path: Path,
+    top_n: int = DEEP_ANALYSIS_TOP_N,
+) -> dict:
+    """
+    Analyze one finding recursively.
+
+    This is a second metadata pass over the selected finding.
+    """
 
     total_bytes = 0
     file_count = 0
     directory_count = 0
+
     extension_stats = {}
     child_stats = {}
     largest_files = []
+
     errors = []
 
     def get_extension(file_path: Path) -> str:
         return file_path.suffix.lower() or "[no extension]"
 
     try:
-        root_stat = path.stat(follow_symlinks=False)
+        root_stat = path.stat(
+            follow_symlinks=False
+        )
 
         if path.is_symlink():
-            return {"path": str(path), "error": "Symbolic links are not analyzed"}
+            return {
+                "path": str(path),
+                "error": "Symbolic links are not analyzed",
+            }
 
         if path.is_file():
             total_bytes = root_stat.st_size
             file_count = 1
 
-            ext = get_extension(path)
-            extension_stats[ext] = {
+            extension = get_extension(path)
+
+            extension_stats[extension] = {
                 "file_count": 1,
-                "size_bytes": root_stat.st_size
+                "size_bytes": root_stat.st_size,
             }
 
             largest_files.append({
                 "name": path.name,
                 "path": str(path),
                 "size_bytes": root_stat.st_size,
-                "size_human": human_size(root_stat.st_size)
+                "size_human": human_size(
+                    root_stat.st_size
+                ),
             })
 
         elif path.is_dir():
             stack = [path]
+            visited = set()
 
             while stack:
                 current = stack.pop()
 
                 try:
+                    current_stat = current.stat(
+                        follow_symlinks=False
+                    )
+
+                    identity = (
+                        current_stat.st_dev,
+                        current_stat.st_ino,
+                    )
+
+                    if identity in visited:
+                        continue
+
+                    visited.add(identity)
+
                     with os.scandir(current) as entries:
                         for entry in entries:
                             candidate = Path(entry.path)
 
                             try:
-                                if entry.is_symlink() or is_excluded(candidate):
+                                if entry.is_symlink():
                                     continue
 
-                                st = entry.stat(follow_symlinks=False)
+                                if is_excluded(candidate):
+                                    continue
 
-                                relative = candidate.relative_to(path)
+                                stat_result = entry.stat(
+                                    follow_symlinks=False
+                                )
+
+                                relative = candidate.relative_to(
+                                    path
+                                )
+
                                 child_name = relative.parts[0]
 
                                 bucket = child_stats.setdefault(
@@ -374,11 +951,13 @@ def deep_analyze(path: Path, top_n: int = 10) -> dict:
                                         "name": child_name,
                                         "size_bytes": 0,
                                         "file_count": 0,
-                                        "directory_count": 0
-                                    }
+                                        "directory_count": 0,
+                                    },
                                 )
 
-                                if entry.is_dir(follow_symlinks=False):
+                                if entry.is_dir(
+                                    follow_symlinks=False
+                                ):
                                     directory_count += 1
 
                                     if len(relative.parts) == 1:
@@ -386,8 +965,10 @@ def deep_analyze(path: Path, top_n: int = 10) -> dict:
 
                                     stack.append(candidate)
 
-                                elif entry.is_file(follow_symlinks=False):
-                                    size = st.st_size
+                                elif entry.is_file(
+                                    follow_symlinks=False
+                                ):
+                                    size = stat_result.st_size
 
                                     total_bytes += size
                                     file_count += 1
@@ -395,10 +976,16 @@ def deep_analyze(path: Path, top_n: int = 10) -> dict:
                                     bucket["size_bytes"] += size
                                     bucket["file_count"] += 1
 
-                                    ext = get_extension(candidate)
+                                    extension = get_extension(
+                                        candidate
+                                    )
+
                                     ext_item = extension_stats.setdefault(
-                                        ext,
-                                        {"file_count": 0, "size_bytes": 0}
+                                        extension,
+                                        {
+                                            "file_count": 0,
+                                            "size_bytes": 0,
+                                        },
                                     )
 
                                     ext_item["file_count"] += 1
@@ -408,53 +995,58 @@ def deep_analyze(path: Path, top_n: int = 10) -> dict:
                                         "name": candidate.name,
                                         "path": str(candidate),
                                         "size_bytes": size,
-                                        "size_human": human_size(size)
+                                        "size_human": human_size(size),
                                     })
 
                                     largest_files.sort(
-                                        key=lambda x: x["size_bytes"],
-                                        reverse=True
+                                        key=lambda item: item["size_bytes"],
+                                        reverse=True,
                                     )
+
                                     del largest_files[top_n:]
 
                             except OSError as exc:
                                 errors.append({
                                     "path": str(candidate),
-                                    "error": str(exc)
+                                    "error": str(exc),
                                 })
 
                 except OSError as exc:
                     errors.append({
                         "path": str(current),
-                        "error": str(exc)
+                        "error": str(exc),
                     })
 
     except OSError as exc:
         return {
             "path": str(path),
-            "error": str(exc)
+            "error": str(exc),
         }
 
     largest_children = sorted(
         child_stats.values(),
-        key=lambda x: x["size_bytes"],
-        reverse=True
+        key=lambda item: item["size_bytes"],
+        reverse=True,
     )[:top_n]
 
     for item in largest_children:
-        item["size_human"] = human_size(item["size_bytes"])
+        item["size_human"] = human_size(
+            item["size_bytes"]
+        )
 
     largest_extensions = sorted(
         [
             {
-                "extension": ext,
+                "extension": extension,
                 **data,
-                "size_human": human_size(data["size_bytes"])
+                "size_human": human_size(
+                    data["size_bytes"]
+                ),
             }
-            for ext, data in extension_stats.items()
+            for extension, data in extension_stats.items()
         ],
-        key=lambda x: x["size_bytes"],
-        reverse=True
+        key=lambda item: item["size_bytes"],
+        reverse=True,
     )[:top_n]
 
     return {
@@ -467,380 +1059,487 @@ def deep_analyze(path: Path, top_n: int = 10) -> dict:
         "extensions": largest_extensions,
         "largest_files": largest_files,
         "scan_error_count": len(errors),
-        "scan_errors": errors[:20]
+        "scan_errors": errors[:50],
     }
 
 
-def human_size(n: int) -> str:
-    value = float(n)
-    for unit in ("B", "KB", "MB", "GB", "TB"):
-        if value < 1024 or unit == "TB":
-            return f"{value:.2f} {unit}"
-        value /= 1024
-    return f"{value:.2f} TB"
+# ============================================================
+# STORAGE DIAGNOSTICS
+# ============================================================
 
+def run_readonly_command(
+    command: list[str],
+    timeout: int = 30,
+) -> dict:
 
-def is_excluded(path: Path) -> bool:
     try:
-        resolved = path.resolve(strict=False)
-    except OSError:
-        resolved = path
-    for prefix in EXCLUDED_PREFIXES:
-        try:
-            if resolved == prefix or prefix in resolved.parents:
-                return True
-        except (OSError, RuntimeError):
-            pass
-    return any(part.lower() in EXCLUDED_NAMES for part in path.parts)
+        process = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
 
+        return {
+            "command": " ".join(command),
+            "returncode": process.returncode,
+            "stdout": process.stdout[-40000:],
+            "stderr": process.stderr[-8000:],
+        }
 
-def app_inventory() -> list[dict]:
-    """Return the full installed app inventory."""
-    return installed_app_inventory()
+    except (
+        OSError,
+        subprocess.TimeoutExpired,
+    ) as exc:
 
-
-def tree_stats(path: Path, errors: set[tuple[str, str]]) -> tuple[int, float]:
-    """One-pass size + newest mtime. Never follows symlinks."""
-    total, newest = 0, 0.0
-    stack = [path]
-    while stack:
-        current = stack.pop()
-        try:
-            st = current.stat(follow_symlinks=False)
-            newest = max(newest, st.st_mtime)
-            if current.is_symlink():
-                continue
-            if current.is_file():
-                total += st.st_size
-                continue
-            if current.is_dir():
-                with os.scandir(current) as it:
-                    for ent in it:
-                        try:
-                            if ent.is_symlink():
-                                continue
-                            est = ent.stat(follow_symlinks=False)
-                            newest = max(newest, est.st_mtime)
-                            if ent.is_dir(follow_symlinks=False):
-                                stack.append(Path(ent.path))
-                            elif ent.is_file(follow_symlinks=False):
-                                total += est.st_size
-                        except OSError as exc:
-                            errors.add((ent.path, str(exc)))
-        except OSError as exc:
-            errors.add((str(current), str(exc)))
-    return total, newest
-
-
-def classify(group: str, mode: str, path: Path) -> tuple[str, str]:
-    name = path.name.lower()
-    if is_excluded(path):
-        return "EXCLUDED", "Sensitive or OS-managed location; excluded from inspection"
-    if mode == "CACHE_REVIEW_ONLY":
-        return "REVIEW_CACHE_ONLY", "Cache-like location; contents may include active app state; no deletion recommendation"
-    if mode == "LOG_REVIEW_ONLY":
-        return "REVIEW_LOG_ONLY", "Log data retained for diagnosis; age alone is not proof it is disposable"
-    if mode == "DEVELOPER_REVIEW":
-        if name in {"deriveddata", "modulecache.noindex", "xcbuilddata"}:
-            return "REVIEW_DEVELOPER_CACHE", "Potentially rebuildable developer cache; inspect before any cleanup"
-        if name in {"archives", "devices", "coresimulator", "documentationcache"}:
-            return "PROTECTED_DEVELOPER_DATA", "May contain archives, simulator state, or developer assets; preserve"
-        return "PROTECTED_DEVELOPER_DATA", "Developer directory may contain projects, archives, simulators, or user data; preserve"
-    return "PROTECTED_APP_DATA", "Application/support/container data may contain personal data or settings; preserve"
-
-
-def run_readonly_command(command: list[str], timeout: int = 20) -> dict:
-    try:
-        proc = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
-        return {"command": " ".join(command), "returncode": proc.returncode,
-                "stdout": proc.stdout[-40000:], "stderr": proc.stderr[-8000:]}
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        return {"command": " ".join(command), "error": str(exc)}
+        return {
+            "command": " ".join(command),
+            "error": str(exc),
+        }
 
 
 def storage_diagnostics() -> dict:
     if platform.system() != "Darwin":
-        return {"note": "macOS-only diagnostics were skipped because this is not macOS."}
+        return {
+            "note": (
+                "macOS-specific diagnostics were skipped "
+                "because this is not macOS."
+            )
+        }
+
     return {
-        "filesystem": run_readonly_command(["df", "-h", "/"]),
-        "apfs": run_readonly_command(["diskutil", "apfs", "list"], timeout=30),
-        "local_time_machine_snapshots": run_readonly_command(["tmutil", "listlocalsnapshots", "/"], timeout=30),
+        "filesystem_usage": run_readonly_command(
+            ["df", "-h"],
+            timeout=30,
+        ),
+        "apfs_volumes": run_readonly_command(
+            ["diskutil", "apfs", "list"],
+            timeout=45,
+        ),
+        "mounted_filesystems": run_readonly_command(
+            ["mount"],
+            timeout=20,
+        ),
+        "local_time_machine_snapshots": run_readonly_command(
+            ["tmutil", "listlocalsnapshots", "/"],
+            timeout=30,
+        ),
     }
 
 
-def scan() -> tuple[list[Finding], list[ScanError], list[dict], list[dict]]:
-    findings: list[Finding] = []
-    error_set: set[tuple[str, str]] = set()
-    root_summary: list[dict] = []
-    for group, root, mode in SCAN_ROOTS:
-        if not root.exists() or is_excluded(root):
-            continue
-        root_size, root_newest = tree_stats(root, error_set)
-        root_summary.append({"group": group, "path": str(root), "size_bytes": root_size,
-                             "size_human": human_size(root_size), "exists": True})
-        try:
-            with os.scandir(root) as it:
-                entries = list(it)
-        except OSError as exc:
-            error_set.add((str(root), str(exc)))
-            continue
-        for ent in entries:
-            candidate = Path(ent.path)
-            try:
-                if ent.is_symlink() or is_excluded(candidate):
-                    continue
-                st = ent.stat(follow_symlinks=False)
-                size, newest = tree_stats(candidate, error_set) if ent.is_dir(follow_symlinks=False) else (st.st_size, st.st_mtime)
-                status, reason = classify(group, mode, candidate)
-                age = max(0, int((time.time() - newest) / DAY)) if newest else None
-                modified = datetime.fromtimestamp(newest).astimezone().isoformat(timespec="seconds") if newest else "unknown"
-                findings.append(Finding(group, status, str(candidate), size, modified, age, reason))
-            except OSError as exc:
-                error_set.add((str(candidate), str(exc)))
-    findings.sort(key=lambda x: x.size_bytes, reverse=True)
-    errors = [ScanError(path, err) for path, err in sorted(error_set)]
-    return findings, errors, app_inventory(), root_summary
-
+# ============================================================
+# REPORT GENERATION
+# ============================================================
 
 def write_reports(
     findings: list[Finding],
     errors: list[ScanError],
     apps: list[dict],
-    roots: list[dict],
+    root_summary: list[dict],
     diagnostics: dict,
+    scan_metadata: dict,
     out_dir: Path,
     deep_analysis: dict,
-    application_mapping: list[dict]
+    application_mapping: list[dict],
 ) -> tuple[Path, Path]:
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
 
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    timestamp = datetime.now().strftime(
+        "%Y%m%d-%H%M%S"
+    )
 
-    jp = out_dir / f"maccleaner-report-{stamp}.json"
-    cp = out_dir / f"maccleaner-report-{stamp}.csv"
+    json_path = out_dir / (
+        f"maccleaner-report-{timestamp}.json"
+    )
+
+    csv_path = out_dir / (
+        f"maccleaner-report-{timestamp}.csv"
+    )
 
     display_findings = [
-        item for item in findings
+        item
+        for item in findings
         if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
     ]
 
     payload = {
         "tool": "MacCleaner",
         "version": VERSION,
-        "generated_at": datetime.now(timezone.utc).astimezone().isoformat(),
+        "generated_at": (
+            datetime.now(timezone.utc)
+            .astimezone()
+            .isoformat()
+        ),
         "mode": "READ_ONLY_NO_DELETION",
-        "safety_policy": "No automatic orphan detection and no cleanup actions",
-
-        "minimum_display_size_bytes": MIN_DISPLAY_SIZE_BYTES,
+        "scan_type": "FULL_ACCESSIBLE_STORAGE",
+        "safety_policy": {
+            "file_deletion": False,
+            "file_modification": False,
+            "file_movement": False,
+            "file_renaming": False,
+            "file_content_reading": False,
+            "symlink_following": False,
+            "sudo_required": False,
+            "automatic_orphan_detection": False,
+        },
+        "minimum_display_size_bytes": (
+            MIN_DISPLAY_SIZE_BYTES
+        ),
         "findings_total_count": len(findings),
-        "findings_displayed_count": len(display_findings),
-
-        "root_summary": roots,
-        "findings": [asdict(x) for x in display_findings],
+        "findings_displayed_count": len(
+            display_findings
+        ),
+        "scan_metadata": scan_metadata,
+        "root_summary": root_summary,
+        "findings": [
+            asdict(item)
+            for item in display_findings
+        ],
         "deep_analysis": deep_analysis,
         "application_mapping": application_mapping,
-
-        "errors": [asdict(x) for x in errors],
+        "errors": [
+            asdict(item)
+            for item in errors
+        ],
         "installed_apps": apps,
-        "storage_diagnostics": diagnostics
+        "storage_diagnostics": diagnostics,
+        "report_note": (
+            "Findings represent top-level filesystem groups. "
+            "Do not sum nested findings as independent storage "
+            "because parent and child analyses can overlap."
+        ),
     }
 
-    jp.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2),
-        encoding="utf-8"
+    json_path.write_text(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
     )
 
-    fields = list(Finding.__dataclass_fields__.keys())
+    fields = list(
+        Finding.__dataclass_fields__.keys()
+    )
 
-    with cp.open("w", newline="", encoding="utf-8-sig") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields)
+    with csv_path.open(
+        "w",
+        newline="",
+        encoding="utf-8-sig",
+    ) as stream:
+
+        writer = csv.DictWriter(
+            stream,
+            fieldnames=fields,
+        )
+
         writer.writeheader()
-        writer.writerows(asdict(x) for x in display_findings)
 
-    return jp, cp
+        writer.writerows(
+            asdict(item)
+            for item in display_findings
+        )
+
+    return json_path, csv_path
 
 
-def write_application_report(mapping, apps):
-    import json
-    from datetime import datetime
+# ============================================================
+# CONSOLE OUTPUT
+# ============================================================
 
-    report_dir = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "MacCleaner-Reports",
-    )
-    os.makedirs(report_dir, exist_ok=True)
+def print_deep_analysis(
+    display_findings: list[Finding],
+    deep_analysis: dict,
+) -> None:
 
-    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    report_path = os.path.join(
-        report_dir,
-        f"maccleaner-app-mapping-{timestamp}.json",
-    )
+    print("\nDEEP ANALYSIS RESULTS")
+    print("=" * 100)
 
-    report = {
-        "version": VERSION,
-        "generated_at": datetime.now().isoformat(),
-        "mode": "READ_ONLY",
-        "installed_app_count": len(apps),
-        "findings": mapping,
-    }
+    for item in display_findings:
+        result = deep_analysis.get(
+            item.path,
+            {},
+        )
 
-    with open(report_path, "w", encoding="utf-8") as file:
-        json.dump(report, file, ensure_ascii=False, indent=2)
+        if "error" in result:
+            print(
+                f"\n{Path(item.path).name}: "
+                f"{result['error']}"
+            )
+            continue
 
-    print(f"\nApplication mapping report: {report_path}")
+        print(f"\n{'=' * 80}")
+        print(f"ITEM: {Path(item.path).name}")
+        print(f"PATH: {item.path}")
+        print(
+            f"TOTAL SIZE: "
+            f"{result['total_size_human']}"
+        )
+        print(
+            f"FILES: "
+            f"{result['file_count']:,}"
+        )
+        print(
+            f"DIRECTORIES: "
+            f"{result['directory_count']:,}"
+        )
+        print(
+            f"ANALYSIS ERRORS: "
+            f"{result['scan_error_count']:,}"
+        )
+
+        print("\nLARGEST SUBFOLDERS")
+
+        for child in result["largest_children"][:10]:
+            print(
+                f"  {child['size_human']:>12}  "
+                f"{child['name']} "
+                f"({child['file_count']:,} files)"
+            )
+
+        print("\nLARGEST FILE TYPES")
+
+        for extension in result["extensions"][:10]:
+            print(
+                f"  {extension['size_human']:>12}  "
+                f"{extension['extension']} "
+                f"({extension['file_count']:,} files)"
+            )
+
+        print("\nLARGEST FILES")
+
+        for file in result["largest_files"][:10]:
+            print(
+                f"  {file['size_human']:>12}  "
+                f"{file['path']}"
+            )
+
+
+# ============================================================
+# MAIN
+# ============================================================
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Read-only macOS System Data and Library storage analyzer"
+        description=(
+            "Read-only full-storage analyzer for macOS"
+        )
     )
 
     parser.add_argument(
         "--output",
-        default=str(Path.cwd() / "MacCleaner-Reports"),
-        help="Report output directory"
+        default=str(
+            Path.cwd() / "MacCleaner-Reports"
+        ),
+        help="Report output directory",
     )
 
     args = parser.parse_args()
 
     if platform.system() != "Darwin":
         print(
-            "WARNING: MacCleaner is designed for macOS; "
-            "macOS-specific storage diagnostics will be skipped."
+            "WARNING: MacCleaner is designed for macOS. "
+            "Some macOS-specific diagnostics will be skipped."
         )
 
-    print(f"\nMacCleaner {VERSION} — READ-ONLY STORAGE ANALYSIS")
+    print(f"\nMacCleaner {VERSION} — FULL STORAGE ANALYSIS")
+
     print(
-        "No files will be deleted, moved, renamed, or modified. "
+        "READ-ONLY MODE: No files will be deleted, moved, "
+        "renamed, or modified."
+    )
+
+    print(
+        "File contents are not read. "
         "Do not run with sudo.\n"
     )
 
-    findings, errors, apps, roots = scan()
+    # --------------------------------------------------------
+    # 1. Application inventory
+    # --------------------------------------------------------
+
+    print("Building installed application inventory...")
+
+    apps = installed_app_inventory()
+
+    print(
+        f"Installed application bundles: {len(apps):,}"
+    )
+
+    # --------------------------------------------------------
+    # 2. Full storage scan
+    # --------------------------------------------------------
+
+    findings, errors, root_summary, scan_metadata = (
+        scan_full_storage()
+    )
+
+    # --------------------------------------------------------
+    # 3. Storage diagnostics
+    # --------------------------------------------------------
+
+    print("\nCollecting storage diagnostics...")
+
     diagnostics = storage_diagnostics()
 
+    # --------------------------------------------------------
+    # 4. Display filter
+    # --------------------------------------------------------
+
     display_findings = [
-        item for item in findings
+        item
+        for item in findings
         if item.size_bytes >= MIN_DISPLAY_SIZE_BYTES
     ]
 
-    print(f"Analyzing {len(display_findings)} largest file findings...")
+    print(
+        f"\nTotal top-level findings: {len(findings):,}"
+    )
+
+    print(
+        f"Findings >= {human_size(MIN_DISPLAY_SIZE_BYTES)}: "
+        f"{len(display_findings):,}"
+    )
+
+    # --------------------------------------------------------
+    # 5. Deep analysis
+    # --------------------------------------------------------
 
     deep_analysis = {}
 
-    for index, item in enumerate(display_findings, start=1):
+    deep_items = display_findings[
+        :MAX_DEEP_ANALYSIS_ITEMS
+    ]
+
+    print(
+        f"\nDeep-analyzing {len(deep_items):,} "
+        f"largest findings..."
+    )
+
+    for index, item in enumerate(
+        deep_items,
+        start=1,
+    ):
         print(
-            f"  [{index}/{len(display_findings)}] "
-            f"{Path(item.path).name}"
+            f"  [{index}/{len(deep_items)}] "
+            f"{item.path}"
         )
 
-        deep_analysis[item.path] = deep_analyze(Path(item.path))
+        deep_analysis[item.path] = deep_analyze(
+            Path(item.path),
+            DEEP_ANALYSIS_TOP_N,
+        )
+
+    # --------------------------------------------------------
+    # 6. Application mapping
+    # --------------------------------------------------------
 
     application_mapping = build_application_mapping(
-        display_findings,
+        deep_items,
         apps,
         deep_analysis,
     )
 
-    jp, cp = write_reports(
-        findings,
-        errors,
-        apps,
-        roots,
-        diagnostics,
-        Path(args.output),
-        deep_analysis,
-        application_mapping,
+    # --------------------------------------------------------
+    # 7. Reports
+    # --------------------------------------------------------
+
+    json_path, csv_path = write_reports(
+        findings=findings,
+        errors=errors,
+        apps=apps,
+        root_summary=root_summary,
+        diagnostics=diagnostics,
+        scan_metadata=scan_metadata,
+        out_dir=Path(args.output),
+        deep_analysis=deep_analysis,
+        application_mapping=application_mapping,
     )
 
-    totals: dict[str, int] = {}
-    counts: dict[str, int] = {}
+    # --------------------------------------------------------
+    # 8. Summary
+    # --------------------------------------------------------
 
+    print("\nSTORAGE SUMMARY")
+    print("=" * 100)
 
-    for item in findings:
-        totals[item.classification] = (
-            totals.get(item.classification, 0) + item.size_bytes
-        )
-        counts[item.classification] = (
-            counts.get(item.classification, 0) + 1
-        )
-
-    print(
-        f"\nInstalled app bundles: {len(apps)} | "
-        f"Total findings: {len(findings)} | "
-        f"Displayed findings: {len(display_findings)} | "
-        f"Unique scan errors: {len(errors)}"
-    )
-
-    print(
-        f"\nMinimum displayed size: "
-        f"{human_size(MIN_DISPLAY_SIZE_BYTES)}"
-    )
-
-    print("\nDeep Analysis Results:")
-
-    for item in display_findings:
-        result = deep_analysis[item.path]
-
-        if "error" in result:
-            print(f"\n{Path(item.path).name}: {result['error']}")
-            continue
-
-        print(f"\n{'=' * 70}")
-        print(f"ITEM: {Path(item.path).name}")
-        print(f"PATH: {item.path}")
-        print(f"TOTAL SIZE: {result['total_size_human']}")
-        print(f"FILES: {result['file_count']}")
-        print(f"DIRECTORIES: {result['directory_count']}")
-        print(f"ANALYSIS ERRORS: {result['scan_error_count']}")
-
-        print("\nLargest subfolders:")
-
-        for child in result["largest_children"][:5]:
-            print(
-                f"  {child['size_human']:>12}  "
-                f"{child['name']} "
-                f"({child['file_count']} files)"
-            )
-
-        print("\nLargest file types:")
-
-        for ext in result["extensions"][:5]:
-            print(
-                f"  {ext['size_human']:>12}  "
-                f"{ext['extension']} "
-                f"({ext['file_count']} files)"
-            )
-
-        print("\nLargest files:")
-
-        for file in result["largest_files"][:5]:
-            print(
-                f"  {file['size_human']:>12}  "
-                f"{file['path']}"
-            )
-
-    print("\nClassification totals (all findings):")
-
-    print(f"\nInstalled app bundles detected: {len(apps)}")
-    print_application_mapping(application_mapping)
-
-    for key in sorted(totals):
+    for item in root_summary:
         print(
-            f"  {key:30} "
-            f"{counts[key]:5} item(s)  "
-            f"{human_size(totals[key])}"
+            f"{item['size_human']:>12}  "
+            f"{item['path']}"
+            f" | {item['file_count']:,} files"
+            f" | {item['directory_count']:,} directories"
         )
 
-    print(f"\nJSON report: {jp}")
-    print(f"CSV report:  {cp}")
+    print_deep_analysis(
+        deep_items,
+        deep_analysis,
+    )
+
+    print_application_mapping(
+        application_mapping
+    )
+
+    # --------------------------------------------------------
+    # 9. Final statistics
+    # --------------------------------------------------------
+
+    print("\nSCAN STATISTICS")
+    print("=" * 100)
+
+    print(
+        f"Directories scanned: "
+        f"{scan_metadata['scanned_directories']:,}"
+    )
+
+    print(
+        f"Files scanned: "
+        f"{scan_metadata['scanned_files']:,}"
+    )
+
+    print(
+        f"Symlinks skipped: "
+        f"{scan_metadata['skipped_symlinks']:,}"
+    )
+
+    print(
+        f"Unique scan errors: "
+        f"{len(errors):,}"
+    )
+
+    print(
+        f"Installed app bundles: "
+        f"{len(apps):,}"
+    )
+
+    print(
+        f"Top-level findings: "
+        f"{len(findings):,}"
+    )
+
+    print(
+        f"Displayed findings: "
+        f"{len(display_findings):,}"
+    )
+
+    print("\nREPORTS")
+    print("=" * 100)
+
+    print(f"JSON report: {json_path}")
+    print(f"CSV report:  {csv_path}")
 
     print(
         "\nIMPORTANT: READ-ONLY ANALYSIS. "
-        "No files were deleted or modified."
+        "No files were deleted, moved, renamed, or modified."
     )
 
     return 0
-
 
 
 if __name__ == "__main__":
